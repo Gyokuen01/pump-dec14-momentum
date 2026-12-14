@@ -22,6 +22,7 @@ interface Coin {
   trades: Trade[];
   prices: PricePoint[];
   creatorSoldSol: number;
+  creatorBuySol: number;
   complete: boolean;
   entries: number;
   cooldownUntil: number;
@@ -60,7 +61,7 @@ class Bot {
       c = {
         mint, creator: creator ?? null, firstTs: ts, firstPrice: null,
         price: null, peakPrice: 0, realSol: 0, trades: [], prices: [],
-        creatorSoldSol: 0, complete: false, entries: 0, cooldownUntil: 0,
+        creatorSoldSol: 0, creatorBuySol: 0, complete: false, entries: 0, cooldownUntil: 0,
       };
       this.coins.set(mint, c);
     } else if (creator && !c.creator) {
@@ -107,7 +108,7 @@ class Bot {
     const isBuy = Boolean(ev.is_buy);
     const user = String(ev.user ?? "");
     c.trades.push({ ts, buy: isBuy, sol, user });
-    if (!isBuy && c.creator && user === c.creator) c.creatorSoldSol += sol;
+    if (c.creator && user === c.creator) { if (isBuy) c.creatorBuySol += sol; else c.creatorSoldSol += sol; }
     const cutoff = ts - 900;
     while (c.trades.length && c.trades[0].ts < cutoff) c.trades.shift();
     while (c.prices.length && c.prices[0].ts < cutoff) c.prices.shift();
@@ -179,15 +180,15 @@ class Bot {
       const heldFor = this.now - pos.entryTs;
       let sellFrac = 0;
       if (c.complete) sellFrac = 1;
-      else if (gain <= -0.20) sellFrac = 1;                    // hard stop
-      else if (peakGain >= 0.60 && c.price <= pos.peakPrice * 0.78) sellFrac = 1;
-      else if (peakGain >= 0.25 && c.price <= pos.peakPrice * 0.84) sellFrac = 1;
+      else if (gain <= -0.08) sellFrac = 1;                    // hard stop
+      else if (peakGain >= 0.50 && c.price <= pos.peakPrice * 0.82) sellFrac = 1;
+      else if (peakGain >= 0.10 && c.price <= pos.peakPrice * 0.92) sellFrac = 1;
       else if (gain >= 1.20 && !pos.secondPartialDone) {
         sellFrac = 0.5; pos.secondPartialDone = true;
-      } else if (gain >= 0.45 && !pos.partialDone) {
+      } else if (gain >= 0.12 && !pos.partialDone) {
         sellFrac = 0.5; pos.partialDone = true;               // bank half
       } else if (heldFor > 7200) sellFrac = 1;                 // recycle 2h
-      else if (heldFor > 3000 && gain < 0.05) sellFrac = 1;    // dead money
+      else if (heldFor > 600 && gain < 0.0) sellFrac = 1;    // dead money
       else {
         const s60 = this.windowStats(c, 60);
         const p60 = this.priceAgo(c, 60);
@@ -211,7 +212,7 @@ class Bot {
           });
           this.pending.set(cid, { side: "sell", mint });
           this.pendingMints.add(mint);
-          if (sellFrac >= 1) c.cooldownUntil = this.now + 600;
+          if (sellFrac >= 1) c.cooldownUntil = this.now + 300;
         }
       }
     }
@@ -219,28 +220,29 @@ class Bot {
   }
 
   entryScore(c: Coin, relaxed: boolean): number | null {
-    if (c.complete || !c.price || c.entries >= 2) return null;
+    if (c.complete || !c.price || c.entries >= 3) return null;
     if (this.now < c.cooldownUntil) return null;
     const age = this.now - c.firstTs;
-    if (age < (relaxed ? 20 : 45)) return null;
-    if (!(c.realSol >= 6.0 && c.realSol <= 72.0)) return null;
+    if (age < (relaxed ? 10 : 30) || age > 600) return null;
+    if (!(c.realSol >= 4.0 && c.realSol <= 20.0)) return null;
     if (c.creatorSoldSol > 0.5) return null;
-    if (c.firstPrice && c.price / c.firstPrice > 9.0) return null;
+    if (!relaxed && c.creatorBuySol < 0.2) return null;
+    if (c.firstPrice && c.price / c.firstPrice > 2.0) return null;
     const s180 = this.windowStats(c, 180);
     const s60 = this.windowStats(c, 60);
-    if (s180.buyers < (relaxed ? 5 : 8)) return null;
-    if (s180.n < (relaxed ? 8 : 12)) return null;
+    if (s180.buyers < (relaxed ? 4 : 8)) return null;
+    if (s180.n < (relaxed ? 6 : 14)) return null;
     const total = s180.buyVol + s180.sellVol;
-    if (total <= 0 || s180.buyVol / total < (relaxed ? 0.55 : 0.62)) return null;
-    if (s180.buyVol < (relaxed ? 1.5 : 2.5)) return null;
+    if (total <= 0 || s180.buyVol / total < (relaxed ? 0.55 : 0.65)) return null;
+    if (s180.buyVol < (relaxed ? 1.0 : 3.0)) return null;
     if (s60.biggestSell > Math.max(1.5, s60.buyVol * 0.45)) return null;
     const p120 = this.priceAgo(c, 120);
     const p30 = this.priceAgo(c, 30);
     if (!p120 || !p30) return null;
     const mom120 = c.price / p120 - 1;
     const mom30 = c.price / p30 - 1;
-    if (mom120 < (relaxed ? 0.02 : 0.08) || mom120 > 1.60) return null;
-    if (mom30 < -0.06) return null;
+    if (mom120 < (relaxed ? -0.05 : 0.0) || mom120 > 1.20) return null;
+    if (mom30 < 0.04) return null;
     return Math.min(mom120, 0.8) * 2.0
       + (s180.buyVol / total) * 1.5
       + Math.min(s180.buyers, 30) / 30.0
@@ -266,8 +268,8 @@ class Bot {
     scored.sort((a, b) => a.neg - b.neg || (a.mint < b.mint ? -1 : 1));
     for (const { neg, mint } of scored.slice(0, Math.min(2, slots))) {
       const c = this.coins.get(mint)!;
-      const cap = c.realSol * 0.009;             // under 100bps-of-reserve cap
-      let size = Math.min(0.45, cap, cash * 0.12);
+      const cap = c.realSol * 0.0098;             // under 100bps-of-reserve cap
+      let size = Math.min(0.20, cap, cash * 0.12);
       size *= 0.65 + 0.35 * Math.min(1, -neg / 3.0);
       if (size < 0.05) continue;
       const cid = this.nextId("buy");
